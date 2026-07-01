@@ -1,0 +1,604 @@
+from pcn import utils
+from pcn.layers import FCLayer, FCPlusLayer
+import torch
+from torch import nn
+import numpy as np
+import wandb
+
+class PCModel(nn.Module):
+    def __init__(self, nodes, mu_dt, act_fn, use_bias=False, kaiming_init=False, positive=False, device=utils.DEVICE):
+        super().__init__()
+        self.nodes = nodes
+        self.mu_dt = mu_dt
+        self.act_fn = act_fn
+        self.n_nodes = len(nodes)
+        self.n_layers = len(nodes) - 1
+        self.device = device
+        
+        if not positive:
+            self.layers = []
+            for l in range(self.n_layers):
+                _act_fn = utils.Linear() if (l == self.n_layers - 1) else self.act_func(self.act_fn)
+                _use_bias = False if (l == self.n_layers - 1) else use_bias
+
+                layer = FCLayer(
+                    in_size=nodes[l],
+                    out_size=nodes[l + 1],
+                    act_fn=_act_fn,
+                    use_bias=_use_bias,
+                    kaiming_init=kaiming_init,
+                    device=device
+                )
+                self.layers.append(layer)
+        else:
+            self.layers = [
+                FCPlusLayer(
+                    in_size=nodes[l],
+                    out_size=nodes[l + 1],
+                    act_fn=self.act_func(self.act_fn),
+                    use_bias=use_bias,
+                    kaiming_init=kaiming_init,
+                    device=device
+                )
+                for l in range(self.n_layers)
+            ]
+        self.layers = nn.ModuleList(self.layers)
+
+    def act_func(self, act_fn):
+        if act_fn == 'sigmoid':
+            return utils.Sigmoid()
+        elif act_fn == 'tanh':
+            return utils.Tanh()
+        elif act_fn == 'relu':
+            return utils.ReLU()
+        elif act_fn == 'linear':
+            return utils.Linear()
+        else:
+            raise ValueError(f'Unsupported activation function: {act_fn}')
+
+    def reset(self):
+        self.preds = [[] for _ in range(self.n_nodes)]
+        self.errs = [[] for _ in range(self.n_nodes)]
+        self.mus = [[] for _ in range(self.n_nodes)]
+
+    def reset_mus(self, batch_size, init_std):
+        for l in range(self.n_layers):
+            self.mus[l] = utils.set_tensor(
+                torch.empty(batch_size, self.layers[l].in_size).normal_(mean=0, std=init_std), self.device
+            )
+
+    def set_target(self, target):
+        self.mus[-1] = target.clone()
+    
+    def set_input(self, inp):
+        self.mus[0] = inp.clone()
+
+    def train_batch(self, img_batch, n_iters, init_std=0.05, fixed_preds=False):
+        batch_size = img_batch.size(0)
+        self.reset()
+        self.reset_mus(batch_size, init_std)
+        self.set_target(img_batch)
+        self.updates(n_iters, fixed_preds=fixed_preds)
+        self.update_grads()
+    
+    def eval_batch(self, img_batch, n_iters, init_std=0.05, fixed_preds=False):
+        batch_size = img_batch.size(0)
+        self.reset()
+        self.reset_mus(batch_size, init_std)
+        self.set_target(img_batch)
+        self.updates(n_iters, fixed_preds=fixed_preds)
+
+    def test_batch(self, img_batch, n_iters, step_tolerance=1e-5, init_std=0.05, fixed_preds=False):
+        batch_size = img_batch.size(0)
+        self.reset()
+        self.reset_mus(batch_size, init_std)
+        self.set_target(img_batch)
+        self.test_updates(n_iters, step_tolerance, fixed_preds=fixed_preds)
+
+    def replay_batch(self, label_batch, n_iters, step_tolerance=1e-5, init_std=0.05, fixed_preds=False):
+        batch_size = label_batch.size(0)
+        self.reset()
+        self.reset_mus(batch_size, init_std)
+        self.set_input(label_batch)
+        self.replay_updates(n_iters, step_tolerance, fixed_preds)
+
+    def generate_batch(self, label_batch, n_iters, step_tolerance=1e-5, init_std=0.05, fixed_preds=False):
+        batch_size = label_batch.size(0)
+        self.reset()
+        self.reset_mus(batch_size, init_std)
+        self.set_input(label_batch)
+        self.generation_updates(n_iters, step_tolerance, fixed_preds)
+
+    def recall_batch(self, img_batch_corrupt, n_iters, indices, step_tolerance=1e-5, init_std=0.05, fixed_preds=False):
+        batch_size = img_batch_corrupt.size(0)
+        self.reset()
+        self.reset_mus(batch_size, init_std)
+        self.set_target(img_batch_corrupt)
+        self.recall_updates(n_iters, step_tolerance, indices, fixed_preds=fixed_preds)
+
+    def precision_recall_batch(self, img_batch_corrupt, n_iters, n_cut, step_tolerance=1e-5, init_std=0.05, fixed_preds=False):
+        batch_size = img_batch_corrupt.size(0)
+        self.reset()
+        self.reset_mus(batch_size, init_std)
+        self.set_target(img_batch_corrupt)
+        self.precision_recall_updates(n_iters, step_tolerance, n_cut, fixed_preds=fixed_preds)
+
+    def updates(self, n_iters, fixed_preds=False):
+        self.preds[0] = utils.set_tensor(torch.zeros(self.mus[0].shape), self.device)
+        self.errs[0] = self.mus[0] - self.preds[0]
+        for n in range(1, self.n_nodes):
+            self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+            self.errs[n] = self.mus[n] - self.preds[n]
+
+        for itr in range(n_iters):
+            for l in range(self.n_layers): # mus[-1] is fixed to the image
+                delta = self.layers[l].backward(self.errs[l + 1]) - self.errs[l]
+                self.mus[l] = self.mus[l] + self.mu_dt * delta
+
+            for n in range(1, self.n_nodes):
+                if not fixed_preds:
+                    self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+                self.errs[n] = self.mus[n] - self.preds[n]
+
+    def replay_updates(self, n_iters, step_tolerance, fixed_preds=False):
+        batch_size = self.mus[0].shape[0]
+        self.plot_batch_errors = [[[] for n in range(self.n_nodes)] for m in range(batch_size)]
+        self.preds[0] = utils.set_tensor(torch.zeros(self.mus[0].shape), self.device)
+        self.errs[0] = self.mus[0] - self.preds[0]
+        for n in range(1, self.n_nodes - 1):
+            self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+            self.errs[n] = self.mus[n] - self.preds[n]
+        self.preds[-1] = self.layers[-1].forward(self.mus[-2])
+        self.errs[-1] = utils.set_tensor(torch.zeros(batch_size, self.layers[-1].out_size))        
+        relative_diff = torch.empty(self.n_layers - 1, batch_size)
+        for itr in range(n_iters): 
+            for l in range(1, self.n_layers): # mus[-1] and mus[0] are fixed
+                delta = self.layers[l].backward(self.errs[l + 1]) - self.errs[l]
+                relative_diff[l-1] = delta.norm(dim=1)/self.mus[l].norm(dim=1)
+                self.mus[l] = self.mus[l] + self.mu_dt * delta
+
+            for n in range(1, self.n_nodes - 1):
+                if not fixed_preds:
+                    self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+                self.errs[n] = self.mus[n] - self.preds[n]
+
+            for n in range(self.n_nodes):
+                errors = self.get_errors(n)/self.nodes[n]
+                for m in range(batch_size):
+                    self.plot_batch_errors[m][n].append(errors[m])        
+
+            if (relative_diff < step_tolerance).sum().item():
+                # Replay
+                n = self.n_nodes - 1
+                if not fixed_preds: 
+                    self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1]) 
+                break
+
+    def precision_recall_updates(self, n_iters, step_tolerance, n_cut, fixed_preds=False):
+        batch_size = self.mus[0].shape[0]
+        self.plot_batch_errors = [[[] for n in range(self.n_nodes)] for m in range(batch_size)]
+        self.preds[0] = utils.set_tensor(torch.zeros(self.mus[0].shape), self.device)
+        self.errs[0] = self.mus[0] - self.preds[0]
+        for n in range(1, self.n_nodes):
+            self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+            self.errs[n] = self.mus[n] - self.preds[n]
+        self.errs[-1][:, n_cut:] = utils.set_tensor(torch.zeros_like(self.errs[-1][:, n_cut:]))
+        relative_diff = torch.empty(self.n_layers - 1, batch_size)
+        for itr in range(n_iters):           
+            for l in range(1, self.n_layers): 
+                delta = self.layers[l].backward(self.errs[l + 1]) - self.errs[l]
+                relative_diff[l-1] = delta.norm(dim=1)/self.mus[l].norm(dim=1)
+                self.mus[l] = self.mus[l] + self.mu_dt * delta
+
+            for n in range(1, self.n_nodes):
+                if not fixed_preds:
+                    self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+                self.errs[n] = self.mus[n] - self.preds[n] 
+            self.errs[-1][:, n_cut:] = utils.set_tensor(torch.zeros_like(self.errs[-1][:, n_cut:]))
+            
+            for n in range(self.n_nodes):
+                errors = self.get_errors(n)/self.nodes[n]
+                for m in range(batch_size):
+                    self.plot_batch_errors[m][n].append(errors[m])
+
+            if (relative_diff < step_tolerance).sum().item():
+                break  
+
+    def generation_updates(self, n_iters, step_tolerance, fixed_preds=False):
+        batch_size = self.mus[0].shape[0]
+        self.plot_batch_errors = [[[] for n in range(self.n_nodes)] for m in range(batch_size)]
+        self.preds[0] = utils.set_tensor(torch.zeros(self.mus[0].shape), self.device)
+        self.errs[0] = self.mus[0] - self.preds[0]
+        for n in range(1, self.n_nodes - 1):
+            self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+            self.errs[n] = self.mus[n] - self.preds[n]
+        self.preds[-1] = self.layers[-1].forward(self.mus[-2])
+        self.errs[-1] = utils.set_tensor(torch.zeros(batch_size, self.layers[-1].out_size))        
+        relative_diff = torch.empty(self.n_layers - 1, batch_size)
+        for itr in range(n_iters): 
+            for l in range(self.n_layers): # mus[-1] is fixed
+                delta = self.layers[l].backward(self.errs[l + 1]) - self.errs[l]
+                relative_diff[l-1] = delta.norm(dim=1)/self.mus[l].norm(dim=1)
+                self.mus[l] = self.mus[l] + self.mu_dt * delta
+
+            for n in range(1, self.n_nodes - 1):
+                if not fixed_preds:
+                    self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+                self.errs[n] = self.mus[n] - self.preds[n]
+
+            for n in range(self.n_nodes):
+                errors = self.get_errors(n)/self.nodes[n]
+                for m in range(batch_size):
+                    self.plot_batch_errors[m][n].append(errors[m])        
+
+            if (relative_diff < step_tolerance).sum().item():
+                # Replay
+                n = self.n_nodes - 1
+                if not fixed_preds: 
+                    self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1]) 
+                break
+        
+    def test_updates(self, n_iters, step_tolerance, fixed_preds=False):
+        batch_size = self.mus[0].shape[0]
+        self.plot_batch_errors = [[[] for n in range(self.n_nodes)] for m in range(batch_size)]
+        self.preds[0] = utils.set_tensor(torch.zeros(self.mus[0].shape), self.device)
+        self.errs[0] = self.mus[0] - self.preds[0]
+        for n in range(1, self.n_nodes):
+            self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+            self.errs[n] = self.mus[n] - self.preds[n]
+        relative_diff = torch.empty(self.n_layers, batch_size)
+        for itr in range(n_iters):           
+            for l in range(self.n_layers): # mus[-1] is fixed to the image
+                delta = self.layers[l].backward(self.errs[l + 1]) - self.errs[l]
+                relative_diff[l] = delta.norm(dim=1)/self.mus[l].norm(dim=1)
+                self.mus[l] = self.mus[l] + self.mu_dt * delta                
+
+            for n in range(1, self.n_nodes):
+                if not fixed_preds:
+                    self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+                self.errs[n] = self.mus[n] - self.preds[n]
+            
+            for n in range(self.n_nodes):
+                errors = self.get_errors(n)/self.nodes[n]
+                for m in range(batch_size):
+                    self.plot_batch_errors[m][n].append(errors[m])
+
+            if (relative_diff < step_tolerance).sum().item():
+                break
+        
+    def recall_updates(self, n_iters, step_tolerance, indices, fixed_preds=False):
+        batch_size = self.mus[0].shape[0]
+        self.plot_batch_errors = [[[] for n in range(self.n_nodes)] for m in range(batch_size)]
+        self.preds[0] = utils.set_tensor(torch.zeros(self.mus[0].shape), self.device)
+        self.errs[0] = self.mus[0] - self.preds[0]
+        for n in range(1, self.n_nodes):
+            self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+            self.errs[n] = self.mus[n] - self.preds[n]
+        relative_diff = torch.empty(self.n_layers, batch_size)
+        for itr in range(n_iters):           
+            for l in range(self.n_layers): 
+                delta = self.layers[l].backward(self.errs[l + 1]) - self.errs[l]
+                relative_diff[l] = delta.norm(dim=1)/self.mus[l].norm(dim=1)
+                self.mus[l] = self.mus[l] + self.mu_dt * delta       
+            # Recall pixels
+            delta = - self.errs[-1]
+            self.mus[-1][:, indices] = self.mus[-1][:, indices] + self.mu_dt * delta[:, indices]
+
+            for n in range(1, self.n_nodes):
+                if not fixed_preds:
+                    self.preds[n] = self.layers[n - 1].forward(self.mus[n - 1])
+                self.errs[n] = self.mus[n] - self.preds[n]            
+            
+            for n in range(self.n_nodes):
+                errors = self.get_errors(n)/self.nodes[n]
+                for m in range(batch_size):
+                    self.plot_batch_errors[m][n].append(errors[m])
+
+            if (relative_diff < step_tolerance).sum().item():
+                break 
+
+    def update_grads(self):
+        for l in range(self.n_layers):
+            self.layers[l].update_gradient(self.errs[l + 1])
+    
+    def get_errors(self, n): # losses 
+        return torch.sum(self.errs[n] ** 2, dim=1).cpu()
+    
+
+
+
+class bPCModel(nn.module):
+    def __init__(self, nodes, mu_dt, act_fn, use_bias=False, kaiming_init=False, positive=False, device=utils.DEVICE,alpha_up=0,alpha_down=1.0):
+        super().__init__()
+        self.nodes = nodes
+        self.mu_dt = mu_dt
+        self.act_fn = act_fn
+        self.n_nodes = len(nodes)
+        self.n_layers = len(nodes) - 1
+        self.device = device
+        self.alpha_up= alpha_up
+        self.alpha_down = alpha_down
+        
+        if not positive:
+            self.uplayers = []
+            self.downlayers = []
+            for l in range(self.n_layers):
+                _act_fn = utils.Linear() if (l == self.n_layers - 1) else self.act_func(self.act_fn)
+                _use_bias = False if (l == self.n_layers - 1) else use_bias
+
+                uplayer = FCLayer(
+                    in_size=nodes[l],
+                    out_size=nodes[l + 1],
+                    act_fn=_act_fn,
+                    use_bias=_use_bias,
+                    kaiming_init=kaiming_init,
+                    device=device
+                )
+                downlayer = FCLayer(
+                    in_size=nodes[l+1],
+                    out_size=nodes[l],
+                    act_fn=_act_fn,
+                    use_bias=_use_bias,
+                    kaiming_init=kaiming_init,
+                    device=device
+                )
+                self.uplayers.append(uplayer)
+                self.downlayers.append(downlayer)
+        else:
+            self.uplayers = [
+                FCPlusLayer(
+                    in_size=nodes[l],
+                    out_size=nodes[l + 1],
+                    act_fn=self.act_func(self.act_fn),
+                    use_bias=use_bias,
+                    kaiming_init=kaiming_init,
+                    device=device
+                )
+                for l in range(self.n_layers)
+            ]
+            self.downlayers = [FCPlusLayer(
+                    in_size=nodes[l+1],
+                    out_size=nodes[l],
+                    act_fn=self.act_func(self.act_fn),
+                    use_bias=use_bias,
+                    kaiming_init=kaiming_init,
+                    device=device
+                )
+                for l in range(self.n_layers)
+            ]
+        self.uplayers = nn.ModuleList(self.uplayers)
+        self.downlayers = nn.ModuleList(self.downlayers)
+    def reset(self):
+        # Séparation des buffers pour les deux directions
+        self.preds_up = [[] for _ in range(self.n_nodes)]
+        self.preds_down = [[] for _ in range(self.n_nodes)]
+        self.errs_up = [[] for _ in range(self.n_nodes)]
+        self.errs_down = [[] for _ in range(self.n_nodes)]
+        self.mus = [[] for _ in range(self.n_nodes)]
+    def act_func(self, act_fn):
+        if act_fn == 'sigmoid':
+            return utils.Sigmoid()
+        elif act_fn == 'tanh':
+            return utils.Tanh()
+        elif act_fn == 'relu':
+            return utils.ReLU()
+        elif act_fn == 'linear':
+            return utils.Linear()
+        else:
+            raise ValueError(f'Unsupported activation function: {act_fn}')
+    def reset_mus(self, batch_size, init_std):
+        for l in range(self.n_layers):
+            self.mus[l] = utils.set_tensor(
+                torch.empty(batch_size, self.layers[l].in_size).normal_(mean=0, std=init_std), self.device
+            )
+
+    def compute_preds_and_errs(self, fixed_preds=False):
+        # Flux "Up" (ex: Label vers Image dans l'indexation)
+        for l in range(self.n_layers):
+            if not fixed_preds or len(self.preds_up[l+1]) == 0:
+                self.preds_up[l+1] = self.uplayers[l].forward(self.mus[l])
+            # Multiplié par alpha_up selon l'équation d'énergie du papier
+            self.errs_up[l+1] = self.alpha_up * (self.mus[l+1] - self.preds_up[l+1])
+            
+        # Flux "Down" (ex: Image vers Label)
+        for l in range(self.n_layers):
+            if not fixed_preds or len(self.preds_down[l]) == 0:
+                self.preds_down[l] = self.downlayers[l].forward(self.mus[l+1])
+            # Multiplié par alpha_down
+            self.errs_down[l] = self.alpha_down * (self.mus[l] - self.preds_down[l])
+    def updates(self, n_iters, clamped_nodes):
+        """
+        clamped_nodes : liste des indices des couches figées. 
+        Ex: [0] pour l'image (classification), [-1] pour le label (génération), [0, -1] (entraînement)
+        """
+        with torch.no_grad():
+            self.compute_preds_and_errs() # Calcul initial
+
+            for itr in range(n_iters):
+                for l in range(self.n_nodes):
+                    
+                    # --- L'astuce est ici : on saute la mise à jour si le noeud est figé ---
+                    # On gère les indices négatifs (ex: -1 pour la dernière couche)
+                    actual_l = l if l not in clamped_nodes and (l - self.n_nodes) not in clamped_nodes else None
+                    if actual_l is None:
+                        continue 
+
+                    # Initialisation de la force (delta) qui va bouger l'activité du noeud l
+                    delta = utils.set_tensor(torch.zeros_like(self.mus[l]), self.device)
+                    
+                    # --- 1. Forces directes (Le noeud l est la CIBLE des prédictions) ---
+                    if l < self.n_nodes - 1:
+                        # L'erreur venant d'en haut tire le noeud vers le haut
+                        delta -= self.errs_down[l] 
+                    if l > 0:
+                        # L'erreur venant d'en bas tire le noeud vers le bas
+                        delta -= self.errs_up[l]
+                    
+                    # --- 2. Forces de rétroaction (Le noeud l est la SOURCE des prédictions) ---
+                    if l > 0:
+                        # Rétroaction de l'erreur causée à la couche l-1
+                        delta += self.downlayers[l-1].backward(self.errs_down[l-1])
+                    if l < self.n_nodes - 1:
+                        # Rétroaction de l'erreur causée à la couche l+1
+                        delta += self.uplayers[l].backward(self.errs_up[l+1])
+
+                    # Application du gradient (Descente d'énergie)
+                    self.mus[l] = self.mus[l] + self.mu_dt * delta
+
+                # Recalcul des erreurs avec les nouvelles activités
+                self.compute_preds_and_errs()
+    def update_grads(self):
+        # Mise à jour purement locale
+        for l in range(self.n_layers):
+            # Le gradient pour uplayers[l] dépend de l'erreur post-synaptique générée en l+1
+            self.uplayers[l].update_gradient(self.errs_up[l+1])
+            
+            # Le gradient pour downlayers[l] dépend de l'erreur post-synaptique générée en l
+            self.downlayers[l].update_gradient(self.errs_down[l])
+            
+    def train_step(self, img_batch, label_batch, n_iters, clamped_nodes):
+        """
+        Effectue une seule itération d'inférence + mise à jour des poids pour un batch.
+        """
+        self.reset_mus(batch_size=img_batch.size(0), init_std=0.1)
+        self.mus[0] = img_batch
+        self.mus[-1] = label_batch
+        
+        # Inférence : on minimise l'énergie
+        self.updates(n_iters, clamped_nodes=clamped_nodes)
+        
+        # Apprentissage : mise à jour des gradients
+        self.update_grads()
+        
+        # Retourne les erreurs pour le logging (optionnel)
+        return self.get_errors() 
+
+    def get_errors(self):
+        # Somme des erreurs pour le suivi
+        return {n: torch.sum(self.errs[n] ** 2, dim=1).mean().item() for n in range(self.n_nodes)}
+    
+class bPCTrainer:
+    def __init__(self, model, optimizer):
+        self.model = model
+        self.optimizer = optimizer
+    
+    def train_epoch(self, data_loader, n_iters, clamped_nodes=[0, -1]):
+        self.model.train() # Mode entraînement
+        epoch_errors = []
+        
+        for batch_id, (img_batch, label_batch) in enumerate(data_loader):
+            # 1. Le Trainer appelle le Moteur pour faire le travail sur le batch
+            batch_errors = self.model.train_step(img_batch, label_batch, n_iters, clamped_nodes)
+            
+            # 2. Le Trainer gère l'optimisation
+            self.optimizer.step()
+            self.optimizer.zero_grad()
+            
+            # 3. Le Trainer gère le logging (WandB, console, etc.)
+            epoch_errors.append(batch_errors)
+            if batch_id % 100 == 0:
+                print(f"Batch {batch_id}: {batch_errors}")
+                
+        return epoch_errors
+
+    def infer_classification(self, img_batch, n_iters):
+        """
+        Mode Classification : On donne l'image, on laisse le label fluctuer.
+        """
+        self.model.eval() # Mode évaluation
+        self.model.reset_mus(batch_size=img_batch.size(0), init_std=0.1)
+        self.model.mus[0] = img_batch
+        # On initialise le label avec du bruit
+        self.model.mus[-1] = torch.randn_like(self.model.mus[-1])
+        
+        # On ne bloque QUE l'image
+        self.model.updates(n_iters, clamped_nodes=[0])
+        return self.model.mus[-1] # Retourne la prédiction du label
+
+    def infer_reconstruction(self, label_batch, n_iters):
+        """
+        Mode Génération : On donne le label, on laisse l'image fluctuer.
+        """
+        self.model.eval()
+        self.model.reset_mus(batch_size=label_batch.size(0), init_std=0.1)
+        self.model.mus[-1] = label_batch
+        # On initialise l'image avec du bruit
+        self.model.mus[0] = torch.randn_like(self.model.mus[0])
+        
+        # On ne bloque QUE le label
+        self.model.updates(n_iters, clamped_nodes=[-1])
+        return self.model.mus[0] # Retourne l'image générée
+
+
+
+
+
+class PCTrainer(object):
+    def __init__(self, model, optimizer=None):
+        self.model = model
+        self.optimizer = optimizer
+
+    def train(self, data_loader, epoch, n_iters, fixed_preds, log=True, log_freq=1000):
+        """
+        Return errors (losses weighted by the inverse of the number of nodes) in all layers averaged over the 
+        training dataset
+        """
+        train_epoch_errors = [[] for _ in range(self.model.n_nodes)]
+        n_batches = len(data_loader)
+        for batch_id, (img_batch, label_batch) in enumerate(data_loader):   
+            self.model.train_batch(img_batch, n_iters, fixed_preds=fixed_preds)
+
+            t = epoch * n_batches + batch_id        
+            self.optimizer.step(
+                curr_epoch=epoch,
+                curr_batch=batch_id,
+                n_batches=n_batches,
+                batch_size=img_batch.size(0),
+                log=log and t%log_freq == 0,
+            )
+        
+            # gather data for the current batch
+            for n in range(self.model.n_nodes):
+                errors = self.model.get_errors(n)/self.model.nodes[n]
+                train_epoch_errors[n] += [errors.mean().item()]
+            
+            # log layer activations (except input) and weights            
+            if log and t%log_freq == 0:
+                for n in range(self.model.n_nodes - 1):
+                    wandb.log({f'latents_{n}': wandb.Histogram(self.model.mus[n].cpu().detach())})
+                    wandb.log({f'weights_{n}': wandb.Histogram(self.model.layers[n].weights.cpu().detach())})
+                    if self.model.layers[n].use_bias:
+                        wandb.log({f'bias_{n}': wandb.Histogram(self.model.layers[n].bias.cpu().detach())})
+
+        # gather data for the full epoch
+        train_errors = []
+        for n in range(self.model.n_nodes):
+            error = np.mean(train_epoch_errors[n])
+            train_errors.append(error)
+        return train_errors 
+    
+    def eval(self, img_batch, n_iters, fixed_preds):
+        """
+        Return errors in all layers averaged over an input validation batch
+        """
+        self.model.eval_batch(img_batch, n_iters, fixed_preds=fixed_preds)
+        valid_errors = []
+        for n in range(self.model.n_nodes):
+            errors = self.model.get_errors(n)/self.model.nodes[n]
+            valid_errors.append(errors.mean().item())
+        return valid_errors
+    
+    def test(self, data_loader, n_iters, fixed_preds) -> float:
+        """
+        Return MSE between original and reconstructed images averaged over the testing dataset
+        """
+        test_mse = 0
+        for img_batch, label_batch in data_loader:  
+            self.model.test_batch(img_batch, n_iters, fixed_preds=fixed_preds)
+            errors = self.model.get_errors(-1)/self.model.nodes[-1] # MSE
+            test_mse += torch.sum(errors).item()
+        n_batches = len(data_loader)
+        batch_size = img_batch.shape[0]
+        test_mse = test_mse/(n_batches*batch_size)
+
+        return float(test_mse)
